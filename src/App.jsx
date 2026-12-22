@@ -78,9 +78,12 @@ export default function App() {
 
   // Initialize Session on Load & Subscribe to Supabase Auth State Changes
   useEffect(() => {
+    let isMounted = true;
+
     async function checkAuth() {
       try {
         const session = await getCurrentUserSession();
+        if (!isMounted) return;
         if (session) {
           setCurrentUser(session.user);
           setUserRole(session.role || 'user');
@@ -94,11 +97,23 @@ export default function App() {
     }
     checkAuth();
 
+    // Re-check role whenever user returns to the tab (e.g., after updating role in Supabase)
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        checkAuth();
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
     // Listen to real-time auth changes from Supabase
+    let subscription = null;
     if (supabase) {
-      const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
+      const { data } = supabase.auth.onAuthStateChange(async (event, session) => {
+        if (!isMounted) return;
         if (session?.user) {
           const role = await fetchUserRole(session.user);
+          if (!isMounted) return;
           setCurrentUser(session.user);
           setUserRole(role);
         } else {
@@ -106,11 +121,15 @@ export default function App() {
           setUserRole('user');
         }
       });
-
-      return () => {
-        subscription?.unsubscribe();
-      };
+      subscription = data?.subscription;
     }
+
+    return () => {
+      isMounted = false;
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      subscription?.unsubscribe();
+    };
   }, []);
 
   // Sync with Supabase if configured

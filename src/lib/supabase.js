@@ -1,18 +1,21 @@
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || '';
-const supabaseAnonKey = 
-  import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY || 
-  import.meta.env.VITE_SUPABASE_ANON_KEY || 
-  '';
+const DEFAULT_SUPABASE_URL = 'https://jagnchohtiytxixzgqel.supabase.co';
+const DEFAULT_SUPABASE_KEY = 'sb_publishable_yqMuys5YCpx4kNr7boS2zA_xn-hHB7H';
+
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || DEFAULT_SUPABASE_URL;
+const supabaseAnonKey =
+  import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+  import.meta.env.VITE_SUPABASE_ANON_KEY ||
+  DEFAULT_SUPABASE_KEY;
 
 export const isSupabaseConfigured = Boolean(
-  supabaseUrl && 
-  supabaseAnonKey && 
+  supabaseUrl &&
+  supabaseAnonKey &&
   supabaseUrl !== 'https://your-project-id.supabase.co'
 );
 
-export const supabase = isSupabaseConfigured 
+export const supabase = isSupabaseConfigured
   ? createClient(supabaseUrl, supabaseAnonKey, {
       auth: {
         persistSession: true,
@@ -24,50 +27,76 @@ export const supabase = isSupabaseConfigured
 // ==========================================
 // ROLE DETERMINATION HELPER
 // ==========================================
-// List of designated primary administrators (owner overrides)
 const OWNER_ADMIN_EMAILS = [
   'abdulrafey12389@gmail.com'
 ];
+
+function isAdminValue(val) {
+  if (val === true) return true;
+  if (typeof val === 'string') {
+    return val.trim().toLowerCase() === 'admin';
+  }
+  return false;
+}
 
 export async function fetchUserRole(user) {
   if (!user) return 'user';
 
   const userEmail = (user.email || '').toLowerCase().trim();
 
-  // 1. Check Owner Admin Email (Guarantees instant admin access even if Supabase table is locked)
+  // 1. Check Owner Admin Email (Guarantees instant admin access even if table permissions are locked)
   if (OWNER_ADMIN_EMAILS.includes(userEmail)) {
     return 'admin';
   }
 
   // 2. Check raw metadata attached to the user JWT token in auth.users
-  if (user.user_metadata?.role === 'admin' || user.app_metadata?.role === 'admin') {
+  if (
+    isAdminValue(user.user_metadata?.role) ||
+    isAdminValue(user.app_metadata?.role) ||
+    isAdminValue(user.user_metadata?.is_admin) ||
+    isAdminValue(user.app_metadata?.is_admin)
+  ) {
     return 'admin';
   }
 
   // 3. Check local storage admin list
   try {
     const localAdmins = JSON.parse(localStorage.getItem('timberplan_admins') || '[]');
-    if (Array.isArray(localAdmins) && localAdmins.includes(userEmail)) {
+    if (Array.isArray(localAdmins) && localAdmins.map(e => String(e).toLowerCase().trim()).includes(userEmail)) {
       return 'admin';
     }
   } catch (e) {
     // ignore
   }
 
-  // 4. Query the Supabase profiles table (catches permissions gracefully)
+  // 4. Query the Supabase profiles table (by id first, then by email as fallback)
   if (supabase) {
     try {
-      const { data: profile, error } = await supabase
-        .from('profiles')
-        .select('role')
-        .eq('id', user.id)
-        .maybeSingle();
+      if (user.id) {
+        const { data: profileById, error: errId } = await supabase
+          .from('profiles')
+          .select('role')
+          .eq('id', user.id)
+          .maybeSingle();
 
-      if (!error && profile?.role === 'admin') {
-        return 'admin';
+        if (!errId && isAdminValue(profileById?.role)) {
+          return 'admin';
+        }
+      }
+
+      if (userEmail) {
+        const { data: profileByEmail, error: errEmail } = await supabase
+          .from('profiles')
+          .select('role')
+          .ilike('email', userEmail)
+          .maybeSingle();
+
+        if (!errEmail && isAdminValue(profileByEmail?.role)) {
+          return 'admin';
+        }
       }
     } catch (e) {
-      // Supabase table not created yet or RLS locked - silently proceed
+      // Table not created yet or permissions restricted - silently proceed
     }
   }
 
@@ -82,7 +111,7 @@ export async function loginUser(email, password) {
   if (isSupabaseConfigured && supabase) {
     const { data, error } = await supabase.auth.signInWithPassword({ email, password });
     if (error) throw error;
-    
+
     const role = await fetchUserRole(data.user);
     return {
       user: data.user,
@@ -90,17 +119,19 @@ export async function loginUser(email, password) {
     };
   } else {
     // Offline / Mock fallback
-    const mockUser = { id: `user-${Date.now()}`, email, role: 'user' };
-    localStorage.setItem('timberplan_current_user', JSON.stringify(mockUser));
-    return { user: mockUser, role: 'user' };
+    const mockUser = { id: `user-${Date.now()}`, email };
+    const role = await fetchUserRole(mockUser);
+    const storedUser = { ...mockUser, role };
+    localStorage.setItem('timberplan_current_user', JSON.stringify(storedUser));
+    return { user: storedUser, role };
   }
 }
 
 export async function registerUser(email, password) {
   if (isSupabaseConfigured && supabase) {
-    const { data, error } = await supabase.auth.signUp({ 
-      email, 
-      password 
+    const { data, error } = await supabase.auth.signUp({
+      email,
+      password
     });
     if (error) throw error;
 
@@ -110,9 +141,11 @@ export async function registerUser(email, password) {
       role
     };
   } else {
-    const newUser = { id: `user-${Date.now()}`, email, role: 'user' };
-    localStorage.setItem('timberplan_current_user', JSON.stringify(newUser));
-    return { user: newUser, role: 'user' };
+    const mockUser = { id: `user-${Date.now()}`, email };
+    const role = await fetchUserRole(mockUser);
+    const storedUser = { ...mockUser, role };
+    localStorage.setItem('timberplan_current_user', JSON.stringify(storedUser));
+    return { user: storedUser, role };
   }
 }
 
@@ -133,9 +166,18 @@ export async function getCurrentUserSession() {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session?.user) return null;
 
-      const role = await fetchUserRole(session.user);
+      // Fetch fresh user metadata from server so role updates take effect immediately on refresh
+      let activeUser = session.user;
+      try {
+        const { data: { user: freshUser } } = await supabase.auth.getUser();
+        if (freshUser) activeUser = freshUser;
+      } catch (e) {
+        // fallback to session.user
+      }
+
+      const role = await fetchUserRole(activeUser);
       return {
-        user: session.user,
+        user: activeUser,
         role
       };
     } catch (err) {
@@ -147,7 +189,8 @@ export async function getCurrentUserSession() {
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        return { user: parsed, role: parsed.role || 'user' };
+        const role = await fetchUserRole(parsed);
+        return { user: parsed, role };
       } catch (e) {
         return null;
       }
